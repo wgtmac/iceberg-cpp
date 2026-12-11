@@ -30,8 +30,41 @@ env:
   PR_NUMBER: ${{ github.event.issue.number }}
 
 jobs:
+  native-rerun:
+    if: >-
+      github.event.issue.number == 13 && github.event.issue.pull_request &&
+      github.event.issue.state == 'open' && startsWith(github.event.comment.body, '/ci ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Rerun the native workflow for this PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMAND: ${{ github.event.comment.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+        run: |
+          case "$COMMAND" in
+            '/ci aws') workflow=aws_test.yml ;;
+            '/ci hive') workflow=hive_test.yml ;;
+            '/ci sql') workflow=sql_catalog_test.yml ;;
+            *) exit 0 ;;
+          esac
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENT_AUTHOR/permission" --jq .permission)
+          [[ "$permission" =~ ^(write|maintain|admin)$ ]] || exit 0
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq 'select(.state == "open") | .head.sha')
+          test -n "$sha"
+          run_id=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+            -f head_sha="$sha" -f event=pull_request -f per_page=100 | \
+            jq -er --argjson pr "$PR_NUMBER" '[.workflow_runs[] | select(any(.pull_requests[]?; .number == $pr))][0].id')
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/rerun"
+          echo "Reran $workflow for PR #$PR_NUMBER at $sha, run $run_id"
+
   authorize:
     if: >-
+      github.event.issue.number != 13 &&
       github.event.issue.pull_request && github.event.issue.state == 'open' &&
       startsWith(github.event.comment.body, '/ci ')
     runs-on: ubuntu-24.04
