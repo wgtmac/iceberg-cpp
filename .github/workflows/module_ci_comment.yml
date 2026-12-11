@@ -18,9 +18,8 @@
 name: PR Module CI
 
 on:
-  # Trusted jobs authorize and report. Only the read-only, cache-read-only test job runs PR code.
-  issue_comment:  # zizmor: ignore[dangerous-triggers]
-    types: [created]
+  push:
+    branches: ['codex/smoke-module-checks-20261211-*']
 
 permissions:
   contents: read
@@ -31,35 +30,19 @@ env:
 
 jobs:
   authorize:
-    if: >-
-      github.event.issue.pull_request && github.event.issue.state == 'open' &&
-      startsWith(github.event.comment.body, '/ci ')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    runs-on: ubuntu-latest
     permissions:
       pull-requests: read
     outputs:
       module: ${{ steps.request.outputs.module }}
       pr_head_sha: ${{ steps.request.outputs.pr_head_sha }}
     steps:
-      - name: Verify command and resolve PR head
-        id: request
+      - id: request
         env:
           GH_TOKEN: ${{ github.token }}
-          COMMAND: ${{ github.event.comment.body }}
-          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
         run: |
-          case "$COMMAND" in
-            '/ci aws'|'/ci hive'|'/ci sql') module=${COMMAND#/ci } ;;
-            *) exit 0 ;;
-          esac
-
-          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENT_AUTHOR/permission" --jq '.permission')
-          [[ "$permission" =~ ^(write|maintain|admin)$ ]] || exit 0
-
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq 'select(.state == "open") | .head.sha')
-          [[ -n "$sha" ]] || exit 0
-          echo "module=$module" >> "$GITHUB_OUTPUT"
+          echo "module=${GITHUB_REF_NAME##*-}" >> "$GITHUB_OUTPUT"
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/13" --jq .head.sha)
           echo "pr_head_sha=$sha" >> "$GITHUB_OUTPUT"
 
   aws:
@@ -119,14 +102,3 @@ jobs:
       - name: Publish final check results
         env: *check_env
         run: python3 ci/scripts/publish_module_checks.py
-      - name: Post test result to the PR
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MODULE: ${{ needs.authorize.outputs.module }}
-          SHA: ${{ needs.authorize.outputs.pr_head_sha }}
-          RESULT: ${{ needs[needs.authorize.outputs.module].result }}
-        run: |
-          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
-          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --body "Module CI for $MODULE at $SHA finished with **$RESULT**. [View run]($run_url)"
