@@ -18,18 +18,45 @@
 name: SQL Catalog Tests
 
 on:
+  push:
+    branches:
+      - main
+    tags:
+      - '**'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src/iceberg/catalog/sql/**'
+      - '!**/CMakeLists.txt'
+      - '!**/*.cmake'
+      - '!**/*.in'
+      - '!**/*.md'
+  workflow_call:
+    inputs:
+      pr_head_sha:
+        description: PR head commit selected by the comment command
+        type: string
+        required: true
+
+concurrency:
+  group: >-
+    ${{ github.event_name == 'issue_comment'
+        && format('module-ci-sql-catalog-{0}', github.event.issue.number)
+        || format('{0}-{1}-{2}', github.repository, github.head_ref || github.sha, github.workflow) }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  ICEBERG_HOME: /tmp/iceberg
+
 jobs:
   sql-catalog:
-    if: github.event.pull_request.number == 13 && github.run_attempt != '1'
-    name: SQL Catalog (${{ matrix.title }}) · Smoke
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    name: SQL Catalog (${{ matrix.title }})
     runs-on: ${{ matrix.runs-on }}
-    timeout-minutes: 5
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -49,17 +76,75 @@ jobs:
             cmake_build_type: Debug
             cmake_extra_args: -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
     steps:
-      - name: Check out the requested PR head
+      - name: Checkout iceberg-cpp
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.pr_head_sha }}
           persist-credentials: false
-      - name: Verify native PR rerun
+      - name: Set up MSVC Developer Command Prompt
+        if: ${{ startsWith(matrix.runs-on, 'windows') }}
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - name: Install dependencies on Ubuntu
+        if: ${{ startsWith(matrix.runs-on, 'ubuntu') }}
         shell: bash
-        env:
-          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Set Ubuntu Compilers
+        if: ${{ startsWith(matrix.runs-on, 'ubuntu') }}
         run: |
-          test "$GITHUB_EVENT_NAME" = pull_request
-          test "$GITHUB_RUN_ATTEMPT" -gt 1
-          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          sleep 60
+          echo "CC=${{ matrix.CC }}" >> $GITHUB_ENV
+          echo "CXX=${{ matrix.CXX }}" >> $GITHUB_ENV
+      - name: Cache vcpkg packages
+        if: ${{ startsWith(matrix.runs-on, 'windows') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vcpkg-cache
+        with:
+          path: C:/vcpkg/installed
+          key: vcpkg-x64-windows-sql-catalog-${{ hashFiles('.github/workflows/sql_catalog_test.yml') }}
+      - name: Install dependencies on Windows
+        if: ${{ startsWith(matrix.runs-on, 'windows') && steps.vcpkg-cache.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: |
+          vcpkg install zlib:x64-windows nlohmann-json:x64-windows nanoarrow:x64-windows roaring:x64-windows sqlite3:x64-windows openssl:x64-windows
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      # CMake 4.5 rejects bundled Boost.Locale's source_group tree.
+      - name: Pin CMake to 4.4.5
+        shell: bash
+        run: |
+          python -m pip install "cmake==4.4.5"
+          cmake --version
+          test "$(cmake --version | tr -d '\r' | head -n 1)" = "cmake version 4.4.5"
+      - name: Set up sccache
+        uses: ./.github/actions/setup-sccache
+        with:
+          key-prefix: sccache-sqlcatalog-${{ matrix.runs-on }}
+      - name: Configure Iceberg
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="${ICEBERG_HOME}" \
+            -DCMAKE_BUILD_TYPE=${{ matrix.cmake_build_type }} \
+            -DICEBERG_BUILD_STATIC=ON \
+            -DICEBERG_BUILD_SHARED=ON \
+            -DICEBERG_BUILD_REST=OFF \
+            -DICEBERG_BUILD_SQL_CATALOG=ON \
+            -DICEBERG_SQL_SQLITE=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            ${{ matrix.cmake_extra_args }}
+      - name: Build SQL catalog tests
+        shell: bash
+        run: cmake --build build --target sql_catalog_test
+      - name: Save sccache
+        if: always() && github.event_name != 'issue_comment'
+        uses: ./.github/actions/save-sccache
+        with:
+          key-prefix: sccache-sqlcatalog-${{ matrix.runs-on }}
+          job-status: ${{ job.status }}
+      - name: Run SQL catalog tests
+        shell: bash
+        run: ctest --test-dir build -R '^sql_catalog_test$' --output-on-failure -C ${{ matrix.cmake_build_type }}
