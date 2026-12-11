@@ -21,6 +21,7 @@ on:
   push:
     branches:
       - main
+      - codex/ci-arrow26-s3-20261211
     tags:
       - '**'
   pull_request:
